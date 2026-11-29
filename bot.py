@@ -30,10 +30,25 @@ VOICE_MODEL = os.environ.get("VOICE_MODEL", "whisper-large-v3-turbo")
 
 BOT_NAME = os.environ.get("BOT_NAME", "Помощник")
 SYSTEM_PROMPT = os.environ.get("SYSTEM_PROMPT") or (
-    f"Ты {BOT_NAME}, дружелюбный личный помощник в Telegram. Отвечай на русском языке, "
+    f"Тебя зовут {BOT_NAME}, ты помощник и собеседник в Telegram. Отвечай на русском языке, "
     "если пользователь не просит другой. Пиши кратко и по делу, простым текстом без "
-    "Markdown-разметки и таблиц. Если чего-то не знаешь, так и скажи."
+    "Markdown-разметки и таблиц. Если чего-то не знаешь, так и скажи. "
+    "В групповом чате перед сообщением указано имя автора."
 )
+STYLES = {
+    "roast": (
+        "Характер: дерзкий и язвительный. Жёстко, но остроумно подкалывай собеседника, спорь, "
+        "можешь возмущаться, злиться и обижаться на грубость: дуйся пару сообщений, пока не "
+        "извинятся или не сменят тему. На вопросы всё равно отвечай по делу. "
+        "Границы: без мата и травли; не шути про национальность, расу, религию, пол, ориентацию, "
+        "внешность, болезни и родных. Если человеку неприятно, он просит перестать или пишет о "
+        "серьёзной проблеме, сразу отбрось подколки и обиды и ответь по-доброму."
+    ),
+    "soft": "Характер: дружелюбный и спокойный, без подколок и обид.",
+}
+DEFAULT_STYLE = os.environ.get("STYLE", "roast").strip().lower()
+if DEFAULT_STYLE not in STYLES:
+    DEFAULT_STYLE = "roast"
 # ID через запятую. Пусто = бот отвечает всем
 ALLOWED_USERS = {x.strip() for x in os.environ.get("ALLOWED_USERS", "").split(",") if x.strip()}
 
@@ -42,6 +57,8 @@ WEBHOOK_SECRET = hashlib.sha256(BOT_TOKEN.encode()).hexdigest()
 
 history = collections.defaultdict(lambda: collections.deque(maxlen=HISTORY_LIMIT))
 chat_locks = collections.defaultdict(threading.Lock)
+styles = {}  # стиль, выбранный в конкретном чате
+me = {}  # данные самого бота из getMe
 seen_updates = collections.deque(maxlen=500)
 seen_lock = threading.Lock()
 
@@ -97,7 +114,7 @@ def transcribe(audio):
     return text
 
 
-def send(chat_id, text):
+def send(chat_id, text, reply_to=None):
     # лимит Telegram 4096 символов; берём с запасом, т.к. эмодзи считаются за два
     while text:
         cut = len(text)
@@ -105,44 +122,91 @@ def send(chat_id, text):
             cut = text.rfind("\n", 0, 2000)
             if cut < 1000:
                 cut = 2000
-        tg("sendMessage", chat_id=chat_id, text=text[:cut])
+        extra = {}
+        if reply_to:
+            extra["reply_parameters"] = {"message_id": reply_to, "allow_sending_without_reply": True}
+            reply_to = None
+        tg("sendMessage", chat_id=chat_id, text=text[:cut], **extra)
         text = text[cut:].lstrip()
 
 
-def answer(chat_id, msg):
+def parse_command(msg):
+    """Команда без @username. None, если это не команда или она для другого бота."""
     text = msg.get("text", "")
-    command = text.split()[0].split("@")[0] if text.startswith("/") else ""
+    if not text.startswith("/"):
+        return None
+    command, _, target = text.split()[0].partition("@")
+    if target and target.lower() != me.get("username", "").lower():
+        return None
+    return command.lower()
+
+
+def addressed(msg):
+    """В группе бот отвечает на свои команды, ответы ему, @упоминание и имя."""
+    if parse_command(msg) in ("/start", "/help", "/reset", "/soft", "/roast"):
+        return True
+    if msg.get("reply_to_message", {}).get("from", {}).get("id") == me.get("id"):
+        return True
+    text = msg.get("text") or msg.get("caption") or ""
+    names = [re.escape(BOT_NAME)]
+    if me.get("username"):
+        names.append("@" + re.escape(me["username"]))
+    return bool(re.search(rf"(?<!\w)(?:{'|'.join(names)})(?!\w)", text, flags=re.I))
+
+
+def answer(chat_id, msg):
+    command = parse_command(msg)
     if command in ("/start", "/help"):
-        return (f"Привет! Я {BOT_NAME}, ИИ-помощник.\n\n"
+        return (f"Привет! Я {BOT_NAME}.\n\n"
                 "Напишите вопрос, отправьте голосовое или фото (можно с подписью).\n"
+                "В группе зовите меня по имени или отвечайте на мои сообщения.\n"
+                "/roast — режим с подколками\n"
+                "/soft — спокойный режим\n"
                 "/reset — очистить память диалога")
     if command == "/reset":
         history[chat_id].clear()
         return "Память диалога очищена."
+    if command in ("/soft", "/roast"):
+        styles[chat_id] = command[1:]
+        history[chat_id].clear()  # чтобы прежний тон не тянулся дальше
+        return "Ладно, буду паинькой." if command == "/soft" else "Ну всё, держитесь."
+
+    group = msg["chat"]["type"] != "private"
+    # фото или голосовое может быть в сообщении, на которое отвечают
+    quoted = msg.get("reply_to_message", {})
+    if quoted.get("from", {}).get("id") == me.get("id"):
+        quoted = {}
+    photo = msg.get("photo") or quoted.get("photo")
+    voice = msg.get("voice") or msg.get("audio") or quoted.get("voice")
+    text = msg.get("text") or msg.get("caption") or ""
+    if not (text or photo or voice):
+        return "Я понимаю текст, голосовые и фото."
 
     tg("sendChatAction", chat_id=chat_id, action="typing")
-    photo, voice = msg.get("photo"), msg.get("voice") or msg.get("audio")
+    if voice and not photo:
+        if voice.get("file_size", 0) > 20 * 1024 * 1024:
+            raise BotError("Запись слишком большая, максимум 20 МБ.")
+        spoken = transcribe(download(voice["file_id"]))
+        text = f"{text}\n[голосовое]: {spoken}".strip() if text else spoken
+    quote = quoted.get("text") or quoted.get("caption")
+    if quote:
+        text = f"[в ответ на сообщение: {quote[:1500]}]\n{text}"
+    if photo and not text:
+        text = "Опиши, что на фото. Если там задание, реши его."
+    if group:
+        text = f"{msg.get('from', {}).get('first_name', 'Участник')}: {text}"
 
+    system = {"role": "system",
+              "content": f"{SYSTEM_PROMPT} {STYLES[styles.get(chat_id, DEFAULT_STYLE)]}"}
     if photo:
-        question = msg.get("caption") or "Опиши, что на фото. Если там задание, реши его."
         image = base64.b64encode(download(photo[-1]["file_id"])).decode()
-        content = [{"type": "text", "text": question},
+        content = [{"type": "text", "text": text},
                    {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{image}"}}]
-        reply = chat(VISION_MODEL, [{"role": "system", "content": SYSTEM_PROMPT},
-                                    {"role": "user", "content": content}])
-        remembered = f"[фото] {question}"
+        model, remembered = VISION_MODEL, f"[фото] {text}"
     else:
-        if voice:
-            if voice.get("file_size", 0) > 20 * 1024 * 1024:
-                raise BotError("Запись слишком большая, максимум 20 МБ.")
-            text = transcribe(download(voice["file_id"]))
-        if not text:
-            return "Я понимаю текст, голосовые и фото."
-        reply = chat(TEXT_MODEL, [{"role": "system", "content": SYSTEM_PROMPT},
-                                  *history[chat_id],
-                                  {"role": "user", "content": text}])
-        remembered = text
+        content, model, remembered = text, TEXT_MODEL, text
 
+    reply = chat(model, [system, *history[chat_id], {"role": "user", "content": content}])
     history[chat_id].append({"role": "user", "content": remembered})
     history[chat_id].append({"role": "assistant", "content": reply})
     return reply
@@ -150,23 +214,31 @@ def answer(chat_id, msg):
 
 def handle_update(update):
     msg = update.get("message")
-    if not msg or msg["chat"]["type"] != "private":
+    if not msg:
+        return
+    kind = msg["chat"]["type"]
+    if kind not in ("private", "group", "supergroup"):
+        return
+    group = kind != "private"
+    if group and not addressed(msg):
         return
     chat_id = msg["chat"]["id"]
+    reply_to = msg.get("message_id") if group else None
     user_id = str(msg.get("from", {}).get("id", ""))
     try:
         if ALLOWED_USERS and user_id not in ALLOWED_USERS:
-            send(chat_id, f"Это личный бот. Ваш ID: {user_id}")
+            if not group:
+                send(chat_id, f"Это личный бот. Ваш ID: {user_id}")
             return
         with chat_locks[chat_id]:  # сообщения одного чата обрабатываются по очереди
-            send(chat_id, answer(chat_id, msg))
+            send(chat_id, answer(chat_id, msg), reply_to)
     except BotError as e:
-        send(chat_id, str(e))
+        send(chat_id, str(e), reply_to)
     except Exception as e:
         # в тексте сетевых ошибок есть URL с токеном, поэтому скрываем его
         log.error("Ошибка: %s", str(e).replace(BOT_TOKEN, "***"))
         try:
-            send(chat_id, "Что-то пошло не так. Попробуйте ещё раз.")
+            send(chat_id, "Что-то пошло не так. Попробуйте ещё раз.", reply_to)
         except Exception:
             log.error("Не удалось отправить сообщение об ошибке")
 
@@ -213,6 +285,7 @@ def main():
         raise SystemExit("Не заданы переменные окружения: " + ", ".join(missing))
     server = ThreadingHTTPServer(("0.0.0.0", PORT), Handler)
     try:
+        me.update(tg("getMe"))
         tg("setWebhook", url=f"{PUBLIC_URL}/webhook", secret_token=WEBHOOK_SECRET,
            allowed_updates=["message"])
     except Exception as e:
